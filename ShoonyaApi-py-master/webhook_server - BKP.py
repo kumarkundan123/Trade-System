@@ -31,7 +31,7 @@ def webhook():
         token = "ZI5ZAX3S7352XNT7Y4775BI5SP57V32J"
         otp = pyotp.TOTP(token).now()
         user = 'FN100750'
-        u_pwd = 'Adib#1985'
+        u_pwd = 'Adib$1985'
         factor2 = otp
         vc = 'FN100750_U'
         app_key = '69cfd90bfff4fa135af8f2e7df2d1d6d'
@@ -54,7 +54,7 @@ def webhook():
     Type = data.get("Type")  # Default to CE if not provided
     if Type == "CALL":
         tradesymbol = 'NIFTY14AUG25C24400'
-    
+                        
 
     qty = 75
     ExistingLongOrShort = "NONE"

@@ -1,0 +1,235 @@
+import json
+import asyncio
+import websockets
+import requests
+import hashlib
+import hmac
+import time
+from fastapi import FastAPI, Request
+import uvicorn
+from DEx_CRED import *
+
+# ================= CONFIG =================
+API_KEY = api_key
+API_SECRET = api_secret
+REST_URL = rest_url
+WS_URL = ws_url
+
+BASE_QTY = 1
+FLIP_QTY = 2
+TICK_ADJUST = 1
+POLL_INTERVAL = 1
+MAX_WAIT_CLOSE = 10
+
+current_position = {"side": None, "qty": 0}
+trade_lock = asyncio.Lock()
+
+# ================= AUTH =================
+def generate_signature(secret, message):
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+def get_auth_headers(method, path, query_string="", payload=""):
+    timestamp = str(int(time.time()))
+    sig_data = method + timestamp + path + query_string + payload
+    signature = generate_signature(API_SECRET, sig_data)
+    return {
+        "api-key": API_KEY,
+        "timestamp": timestamp,
+        "signature": signature,
+        "User-Agent": "python-rest-client",
+        "Content-Type": "application/json",
+    }
+
+def get_ws_auth_message():
+    ts = str(int(time.time()))
+    sig = generate_signature(API_SECRET, "GET" + ts + "/live")
+    return {"type": "auth", "payload": {"api-key": API_KEY, "signature": sig, "timestamp": ts}}
+
+# ================= SYMBOL =================
+def convert_tradingview_symbol(tv_symbol):
+    mapping = {"DELTAIN:BTCUSD.P": "BTCUSD", "DELTAIN:ETHUSD.P": "ETHUSD", "DELTAIN:SOLUSD.P": "SOLUSD"}
+    if tv_symbol in mapping:
+        return mapping[tv_symbol]
+    sym = tv_symbol.split(":")[-1]
+    return sym[:-2] if sym.endswith(".P") else sym
+
+# ================= FASTAPI =================
+app = FastAPI()
+
+@app.post("/trade")
+async def receive_trade(request: Request):
+    data = await request.json()
+    signal, symbol = data.get("signal"), data.get("symbol")
+    print(f"[Webhook] Signal: {signal} | Symbol: {symbol}")
+    asyncio.create_task(execute_trade(signal, symbol))
+    return {"status": "received"}
+
+# ================= PRODUCT =================
+def get_product_id(symbol):
+    try:
+        url = REST_URL.replace("/v2/orders", "") + "/v2/products"
+        headers = get_auth_headers("GET", "/v2/products")
+        r = requests.get(url, headers=headers, timeout=10)
+        if r.status_code == 200:
+            for p in r.json().get("result", []):
+                if p["symbol"] == symbol:
+                    return p["id"]
+    except Exception as e:
+        print(f"[get_product_id] {e}")
+    return None
+
+# ================= POSITIONS =================
+def get_open_position(product_id):
+    try:
+        url = REST_URL.replace("/v2/orders", "") + "/v2/positions"
+        headers = get_auth_headers("GET", "/v2/positions")
+        r = requests.get(url, headers=headers, timeout=10)
+        if r.status_code == 200:
+            for pos in r.json().get("result", []):
+                if pos["product_id"] == product_id and float(pos["size"]) > 0:
+                    return {"side": pos["side"].upper(), "size": float(pos["size"])}
+    except Exception as e:
+        print(f"[get_open_position] {e}")
+    return {"side": None, "size": 0}
+
+def close_position(product_id, side, qty):
+    opposite = "BUY" if side.upper() == "SELL" else "SELL"
+    payload = json.dumps({
+        "product_id": product_id,
+        "side": opposite.lower(),
+        "order_type": "market_order",
+        "size": qty,
+        "time_in_force": "ioc",
+    })
+    headers = get_auth_headers("POST", "/v2/orders", "", payload)
+    try:
+        url = f"{REST_URL}/v2/orders"
+        r = requests.post(url, headers=headers, data=payload, timeout=10)
+        print(f"[Close] Status {r.status_code} | {r.text[:120]}")
+        return r.status_code == 200
+    except Exception as e:
+        print(f"[Close] {e}")
+        return False
+
+async def wait_for_position_close(product_id):
+    for _ in range(MAX_WAIT_CLOSE):
+        pos = get_open_position(product_id)
+        if pos["side"] is None or pos["size"] == 0:
+            print("[Close] Confirmed closed.")
+            return True
+        await asyncio.sleep(POLL_INTERVAL)
+    print("[Close] Timeout waiting for position to close.")
+    return False
+
+# ================= ORDER =================
+def place_limit_order(product_id, side, price, qty):
+    endpoint = '/v2/orders'
+    url = f"{REST_URL}{endpoint}"  # append endpoint to base URL
+
+    payload = json.dumps({
+        "product_id": product_id,
+        "side": side.lower(),
+        "order_type": "limit_order",
+        "size": qty,
+        "limit_price": str(price),
+        "time_in_force": "gtc",
+    })
+
+    headers = get_auth_headers('POST', endpoint, '', payload)
+
+    try:
+        r = requests.post(url, headers=headers, data=payload, timeout=10)
+        print(f"[Order] {r.status_code} | {r.text[:120]}")
+        return r.json() if r.text.strip() else {"error": f"Empty response (HTTP {r.status_code})"}
+    except Exception as e:
+        print(f"[Order] {e}")
+        return {"error": str(e)}
+
+
+# ================= ORDERBOOK =================
+def parse_orderbook_price(side, label):
+    try:
+        if not side:
+            return None
+        entry = side[0]
+        if isinstance(entry, dict):
+            return float(entry.get("limit_price") or entry.get("price"))
+        elif isinstance(entry, list):
+            return float(entry[0])
+    except Exception as e:
+        print(f"[Parse {label}] {e}")
+    return None
+
+# ================= EXECUTION =================
+async def execute_trade(signal, symbol):
+    global current_position
+    async with trade_lock:
+        side = signal.upper()
+        delta_symbol = convert_tradingview_symbol(symbol)
+        print(f"[Execute] {side} | {delta_symbol}")
+
+        product_id = get_product_id(delta_symbol)
+        if not product_id:
+            print("[Execute] Product not found.")
+            return
+
+        live_pos = get_open_position(product_id)
+        print(f"[Execute] Live position: {live_pos}")
+
+        # Ignore duplicate
+        if live_pos["side"] == side:
+            print(f"[Execute] Duplicate {side} ignored.")
+            return
+
+        # Close opposite if needed
+        if live_pos["side"] and live_pos["side"] != side:
+            print("[Execute] Closing opposite position...")
+            if close_position(product_id, live_pos["side"], live_pos["size"]):
+                await wait_for_position_close(product_id)
+            else:
+                print("[Execute] Close failed, abort flip.")
+                return
+
+        qty = BASE_QTY if not live_pos["side"] else FLIP_QTY
+
+        # Fetch orderbook price
+        try:
+            async with websockets.connect(WS_URL) as ws:
+                await ws.send(json.dumps(get_ws_auth_message()))
+                auth_res = json.loads(await ws.recv())
+                if auth_res.get("message") != "Authenticated":
+                    print("[WS] Auth failed.")
+                    return
+                sub_msg = {"type": "subscribe", "payload": {"channels": [{"name": "l2_orderbook", "symbols": [delta_symbol]}]}}
+                await ws.send(json.dumps(sub_msg))
+                bid, ask = None, None
+                for _ in range(10):
+                    data = json.loads(await ws.recv())
+                    if data.get("type") == "l2_orderbook":
+                        bid = parse_orderbook_price(data.get("buy"), "Buy")
+                        ask = parse_orderbook_price(data.get("sell"), "Sell")
+                        if bid and ask:
+                            break
+        except Exception as e:
+            print(f"[WS] {e}")
+            return
+
+        if not bid or not ask:
+            print("[Execute] No orderbook data.")
+            return
+
+        price = bid + TICK_ADJUST if side == "BUY" else ask - TICK_ADJUST
+        print(f"[Execute] {side} {qty} @ {price}")
+        resp = place_limit_order(product_id, side, price, qty)
+
+        if "result" in resp:
+            print(f"[Execute] Order placed ID: {resp['result'].get('id')}"+ time.strftime(" at %Y-%m-%d %H:%M:%S", time.localtime()))
+            current_position.update({"side": side, "qty": qty})
+        else:
+            print(f"[Execute] Order failed: {resp}")
+
+# ================= RUN =================
+if __name__ == "__main__":
+    print(f"[START] REST: {REST_URL}")
+    print(f"[START] WS:   {WS_URL}")
+    uvicorn.run(app, host="0.0.0.0", port=8000)

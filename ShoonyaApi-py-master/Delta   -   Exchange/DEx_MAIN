@@ -1,0 +1,23 @@
+from DEx_CRED import DeltaTrader
+import time
+
+# Initialize trader
+trader = DeltaTrader()
+
+# Start live price feed
+trader.start_websocket()
+time.sleep(2)  # Wait for initial data
+
+# Place orders
+trader.place_limit_order("sell", size=1)
+# trader.place_limit_order("sell", size=1)  # Uncomment if needed
+
+# Keep monitoring
+print("Monitoring live prices... Press Ctrl+C to exit")
+try:
+    while True:
+        time.sleep(5)
+except KeyboardInterrupt:
+    print("Shutting down...")
+    if trader.ws:
+        trader.ws.close()

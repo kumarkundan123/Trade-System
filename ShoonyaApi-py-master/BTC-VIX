@@ -1,0 +1,184 @@
+# Save as btc_hourly_vol_heatmap.py and run with: python btc_hourly_vol_heatmap.py
+# Requires: pandas, numpy, matplotlib, seaborn, requests, tqdm, zipfile, io
+# Install with: pip install pandas numpy matplotlib seaborn requests tqdm
+
+import os
+import io
+import zipfile
+import math
+from datetime import datetime, timedelta
+import requests
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from tqdm import tqdm
+import requests
+url = "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2025-01.zip"
+r = requests.get(url, timeout=20)
+print("Status:", r.status_code)
+print("Size:", len(r.content))
+quit()
+
+# ---------- PARAMETERS ----------
+# timeframe to analyze
+DAYS = 365  # last 12 months ~ 365 days
+# Use Binance monthly klines archive (spot or futures). We'll use spot monthly 1h files:
+BASE_INDEX_URL = "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1h/"
+TMP_DIR = "binance_btc_1h_tmp"
+OUT_CSV = "btc_hourly_vol_by_ist_hour.csv"
+PLOT_DIR = "plots_btc_vol"
+os.makedirs(TMP_DIR, exist_ok=True)
+os.makedirs(PLOT_DIR, exist_ok=True)
+
+# Helper to generate list of monthly file names covering last 12 months
+today = datetime.utcnow().date()
+start_date = today - timedelta(days=DAYS)
+# create year-month list from start_date to today
+months = []
+cur = start_date.replace(day=1)
+while cur <= today:
+    months.append(cur.strftime("%Y-%m"))
+    # advance month
+    year = cur.year + (cur.month // 12)
+    month = (cur.month % 12) + 1
+    cur = cur.replace(year=year, month=month, day=1)
+
+# map months -> file names on data.binance.vision
+filenames = [f"BTCUSDT-1h-{m}.zip" for m in months]
+
+# ---------- DOWNLOAD FILES (if exist) ----------
+def download_file(url):
+    r = requests.get(url, stream=True, timeout=30)
+    r.raise_for_status()
+    return r.content
+
+downloaded_csvs = []
+for fname in tqdm(filenames, desc="files"):
+    url = BASE_INDEX_URL + fname
+    try:
+        content = download_file(url)
+    except Exception as e:
+        # file might not exist for very recent month name mismatch; skip gracefully
+        # print(f"skipping {fname}: {e}")
+        continue
+    # unzip in memory and read the CSV inside
+    try:
+        z = zipfile.ZipFile(io.BytesIO(content))
+        # find the csv file inside (usually BTCUSDT-1h-YYYY-MM.csv)
+        csv_names = [n for n in z.namelist() if n.lower().endswith(".csv")]
+        if not csv_names:
+            continue
+        with z.open(csv_names[0]) as f:
+            df = pd.read_csv(f, header=None)
+            # Binance kline csv format: open_time,open,high,low,close,volume,close_time,quote_av,trade_count,taker_base,taker_quote,ignore
+            df = df.iloc[:, :6]
+            df.columns = ["open_time_ms", "open", "high", "low", "close", "volume"]
+            downloaded_csvs.append(df)
+    except Exception as e:
+        # print("error reading zip", fname, e)
+        continue
+
+if not downloaded_csvs:
+    raise SystemExit("No monthly files downloaded — check connectivity or the BASE_INDEX_URL/file list.")
+
+# ---------- CONCAT & PREP ----------
+data = pd.concat(downloaded_csvs, ignore_index=True)
+# convert ms to datetime UTC
+data['open_time'] = pd.to_datetime(data['open_time_ms'], unit='ms', utc=True)
+for c in ["open","high","low","close","volume"]:
+    data[c] = pd.to_numeric(data[c], errors='coerce')
+
+# filter last DAYS from now
+cutoff = pd.Timestamp.utcnow(tz='UTC') - pd.Timedelta(days=DAYS)
+data = data[data['open_time'] >= cutoff].copy()
+data.sort_values('open_time', inplace=True)
+data.reset_index(drop=True, inplace=True)
+
+# ---------- COMPUTE VOLATILITY MEASURES ----------
+# Range-based: (high - low) / open
+data['range_vol'] = (data['high'] - data['low']) / data['open']
+
+# Returns-based: hourly log returns; collect rolling std of returns (we'll compute per-hour std across dataset)
+data['log_ret'] = np.log(data['close'] / data['open'])
+
+# Convert to IST (UTC+5:30)
+data['open_time_ist'] = data['open_time'].dt.tz_convert('Asia/Kolkata')
+data['ist_hour'] = data['open_time_ist'].dt.hour
+data['utc_hour'] = data['open_time'].dt.hour
+
+# ---------- AGGREGATE BY IST HOUR ----------
+agg = data.groupby('ist_hour').agg(
+    range_vol_mean=('range_vol', 'mean'),
+    range_vol_median=('range_vol','median'),
+    range_vol_std=('range_vol','std'),
+    returns_std=('log_ret', lambda x: x.std()),  # realized returns std across all hours of that bin
+    count=('log_ret','count')
+).reset_index().sort_values('ist_hour')
+
+# Also compute returns-based in percent annualized (optional) — but we will keep raw hourly std
+# Save CSV
+agg['utc_hour_mode'] = data.groupby('ist_hour')['utc_hour'].agg(lambda x: x.mode().iat[0])
+agg.to_csv(OUT_CSV, index=False)
+print(f"Saved aggregated CSV -> {OUT_CSV}")
+
+# ---------- HEATMAP DATA (hour x day-of-week optional) ----------
+# For heatmap, we'll compute mean vol for each IST hour vs day-of-week (0=Mon)
+data['dow'] = data['open_time_ist'].dt.weekday
+heat_range = data.pivot_table(index='ist_hour', columns='dow', values='range_vol', aggfunc='mean').fillna(0)
+heat_returns = data.pivot_table(index='ist_hour', columns='dow', values='log_ret', aggfunc=lambda x: x.std()).fillna(0)
+
+# ---------- PLOT HEATMAPS ----------
+plt.figure(figsize=(10,6))
+sns.heatmap(heat_range, annot=False, fmt=".4f", cmap='viridis')
+plt.title("BTC range-vol heatmap (mean (high-low)/open) by IST hour (rows) vs weekday (cols)")
+plt.ylabel("IST Hour")
+plt.xlabel("Day of week (0=Mon)")
+plt.tight_layout()
+plt.savefig(os.path.join(PLOT_DIR, "heatmap_range_by_ist_hour_dow.png"), dpi=150)
+plt.close()
+
+plt.figure(figsize=(10,6))
+sns.heatmap(heat_returns, annot=False, fmt=".6f", cmap='magma')
+plt.title("BTC returns-vol heatmap (std of hourly log returns) by IST hour vs weekday")
+plt.ylabel("IST Hour")
+plt.xlabel("Day of week (0=Mon)")
+plt.tight_layout()
+plt.savefig(os.path.join(PLOT_DIR, "heatmap_returns_by_ist_hour_dow.png"), dpi=150)
+plt.close()
+
+# Also plot a simple bar chart of mean volatility by IST hour (0-23)
+plt.figure(figsize=(12,5))
+plt.plot(agg['ist_hour'], agg['range_vol_mean'], marker='o', label='range_mean ((H-L)/O)')
+plt.plot(agg['ist_hour'], agg['returns_std'], marker='o', label='returns_std (hourly log-ret)')
+plt.xticks(range(0,24))
+plt.grid(alpha=0.2)
+plt.legend()
+plt.title("BTC volatility by IST hour (last ~12 months)")
+plt.xlabel("IST Hour")
+plt.ylabel("Volatility (raw units)")
+plt.tight_layout()
+plt.savefig(os.path.join(PLOT_DIR, "vol_by_ist_hour_line.png"), dpi=150)
+plt.close()
+
+print("Plots saved in folder:", PLOT_DIR)
+
+# ---------- REPORT highest/lowest hours ----------
+# For range-based
+hi_range_row = agg.loc[agg['range_vol_mean'].idxmax()]
+lo_range_row = agg.loc[agg['range_vol_mean'].idxmin()]
+# For returns-based
+hi_ret_row = agg.loc[agg['returns_std'].idxmax()]
+lo_ret_row = agg.loc[agg['returns_std'].idxmin()]
+
+print("\nRange-based (mean (H-L)/O): highest IST hour ->", int(hi_range_row['ist_hour']),
+      f" mean={hi_range_row['range_vol_mean']:.6f}  (count={int(hi_range_row['count'])})")
+print("Range-based: lowest IST hour ->", int(lo_range_row['ist_hour']),
+      f" mean={lo_range_row['range_vol_mean']:.6f}  (count={int(lo_range_row['count'])})")
+
+print("\nReturns-based (hourly log-return std): highest IST hour ->", int(hi_ret_row['ist_hour']),
+      f" std={hi_ret_row['returns_std']:.6f}  (count={int(hi_ret_row['count'])})")
+print("Returns-based: lowest IST hour ->", int(lo_ret_row['ist_hour']),
+      f" std={lo_ret_row['returns_std']:.6f}  (count={int(lo_ret_row['count'])})")
+
+print("\nCSV saved:", OUT_CSV)

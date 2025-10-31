@@ -1,0 +1,59 @@
+{
+  "api": {
+    "base_url": "https://api.india.delta.exchange",
+    "websocket_url": "wss://socket.india.delta.exchange",
+    "testnet_base_url": "https://cdn-ind.testnet.deltaex.org",
+    "testnet_websocket_url": "wss://socket-ind.testnet.deltaex.org",
+    "use_testnet": true
+  },
+  "credentials": {
+    "api_key": "your_api_key_here",
+    "api_secret": "your_api_secret_here"
+  },
+  "strategy": {
+    "underlying_asset": "BTC",
+    "timeframe_minutes": 15,
+    "vwap_periods": 20,
+    "entry_threshold_below_vwap": 0.02,
+    "exit_threshold_above_vwap": 0.01,
+    "max_positions": 2,
+    "position_size": 1
+  },
+  "risk_management": {
+    "max_loss_per_trade": 1000,
+    "max_daily_loss": 5000,
+    "emergency_stop_loss": 0.5,
+    "api_failure_timeout": 30,
+    "max_position_size": 10
+  },
+  "indicators": {
+    "rsi": {
+      "enabled": true,
+      "period": 14,
+      "overbought": 70,
+      "oversold": 30
+    },
+    "macd": {
+      "enabled": true,
+      "fast_period": 12,
+      "slow_period": 26,
+      "signal_period": 9
+    },
+    "stochastic": {
+      "enabled": false,
+      "k_period": 14,   
+      "d_period": 3
+    }
+  },
+  "logging": {
+    "level": "INFO",
+    "file": "logs/trading_system.log",
+    "max_file_size": "10MB",
+    "backup_count": 5
+  },
+   "execution": {
+    "default_order_type": "limit_order",
+    "price_update_interval": 30,
+    "max_retry_attempts": 10
+  }
+}
