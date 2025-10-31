@@ -215,9 +215,10 @@ signal.signal(signal.SIGTERM, _signal_handler)
 # -------- MAIN: login, start ws on main thread, subscribe, block --------
 def main():
     global api
-
+    
     logger.info("Initializing API client via api_client.get_api()")
     api = get_api()
+    
     if api is None:
         logger.error("get_api() returned None. Fix api_client.get_api(). Exiting.")
         return
